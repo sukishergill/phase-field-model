@@ -583,7 +583,7 @@ function [c, resid_hist] = gradient_descent_cos(c, eps, eta, Grid, maxit, tol)
 N = prod(Grid.N);
 k2r = Grid.k2(1:Grid.Nc(1), 1:Grid.Nc(2));
 k2r = k2r(:);
-Lop = -eps^4*k2r.^3 + eta*eps^2*k2r.^2;
+Lop = -eps^4*k2r.^3 - eta*eps^2*k2r.^2;
 
 ck = expand_cos(c, Grid.N, Grid.Nc);
 u = real(ifftn(ck * N));
@@ -592,6 +592,9 @@ E = SSAV_FCH_helpers.compute_E_direct(u, ck*N, eps, eta, Grid);
 dtau = 1e-3;
 dtau_min = 1e-8;
 resid_hist = zeros(maxit, 1);
+res_trial_hist = zeros(maxit,1);
+energy_diff_hist = zeros(maxit,1);
+dtau_hist = zeros(maxit,1);
 
 for it = 1:maxit
     mu = compute_mu_cos(c, eps, eta, Grid);
@@ -624,6 +627,12 @@ for it = 1:maxit
     ck_trial = expand_cos(c_trial, Grid.N, Grid.Nc);
     u_trial = real(ifftn(ck_trial * N));
     E_trial = SSAV_FCH_helpers.compute_E_direct(u_trial, ck_trial*N, eps, eta, Grid);
+
+    mu_trial = compute_mu_cos(c_trial, eps, eta, Grid);
+
+    res_trial_hist(it) = norm(mu_trial(2:end));
+    energy_diff_hist(it) = E_trial - E;
+    dtau_hist(it) = dtau;
 
     if E_trial > E
         dtau = dtau * 0.5;
