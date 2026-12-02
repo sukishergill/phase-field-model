@@ -43,8 +43,8 @@ if ~sst_replot
     load('SpotStripe_OptimalDomains.mat', ...
      'Lopts','m0','N','eps','eta');
 
-    L_stripe = [Lopts(1), Lopts(1)/sqrt(3)];
-    L_spot  = [Lopts(2), Lopts(2)];
+    L_stripe = [Lopts(1), Lopts(1)];
+    L_spot  = [Lopts(2), Lopts(2)*sqrt(3)];
 
     layer = @(s) (1 - tanh(s / (sqrt(2)*eps))) / 2;    % ~1 inside (s < 0), ~0 outside
     frac = (1 - m0) / 2;                    % area fraction of the u ~ -1 phase
@@ -121,9 +121,9 @@ if ~sst_replot
         Ec(i) = SSAV_FCH_helpers.compute_E_direct(uc, fftn(uc), eps, eta, Grid);
     end
 
-    save(out_file, 'branches', 'names', 'm0', 'N', 'L', 'd', 'eps', 'eta', 'mm', 'Ec', 'Grid');
+    save(out_file, 'branches', 'names', 'm0', 'N', 'Ls', 'd', 'eps', 'eta', 'mm', 'Ec', 'Grid');
 else
-    load(out_file, 'branches', 'names', 'm0', 'N', 'L', 'd', 'eps', 'eta', 'mm', 'Ec', 'Grid');
+    load(out_file, 'branches', 'names', 'm0', 'N', 'Ls', 'd', 'eps', 'eta', 'mm', 'Ec', 'Grid');
 end
 
 %% energy diagram: E against m, full range and zoomed on the two branches
