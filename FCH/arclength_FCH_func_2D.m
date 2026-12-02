@@ -88,6 +88,8 @@ Ncy = Grid.N(2)/2 + 1;
 
 Grid.Nc = [Ncx, Ncy];       % number of independent cosine (even) Fourier coefficients
 
+if nargin < 6, opts = struct(); end
+
 % Weights of the arclength inner product on the reduced coefficients.
 % Each reduced coefficient c(i,j) stands for 1, 2 or 4 entries of the full
 % ck (interior indices are mirrored in each direction), so by Parseval
@@ -134,6 +136,23 @@ u = real(ifftn(ck * N));
 m = m0;
 
 E = SSAV_FCH_helpers.compute_E_direct(u, ck*N, eps, eta, Grid);       %#ok<NASGU> initial E(u), unused after this (extend_branch recomputes it)
+
+
+% Relaxation-only mode: return without continuation.
+if isfield(opts, 'relax_only') && opts.relax_only
+
+    u_vals = {u};
+    E_vals = E;
+    m_vals = m0;
+    mu = compute_mu_cos(c,eps,eta,Grid);
+
+    diag1nostics = struct( ...
+        'gd_resid', gd_resid, ...
+        'polish_resid', polish_resid, ...
+        'final_residual', norm(mu(2:end)));
+
+    return
+end
 
 % ------------------------------------------------------------------------
 % Initial tangent. A "correct" null-vector from the SVD of the bordered
@@ -1155,4 +1174,66 @@ if isfield(opts, name) && ~isempty(opts.(name))
 else
     val = default;
 end
+end
+
+function [u, E, diagnostics] = relax_FCH_func_2D( ...
+    u0, m0, eps, eta, Grid, opts)
+% RELAX_FCH_FUNC_2D
+% Relax an initial FCH profile to a steady state at fixed mass.
+% Does NOT perform pseudo-arclength continuation.
+
+if nargin < 6
+    opts = struct();
+end
+
+N = prod(Grid.N);
+
+Ncx = Grid.N(1)/2 + 1;
+Ncy = Grid.N(2)/2 + 1;
+Grid.Nc = [Ncx, Ncy];
+
+% Convert initial condition to reduced cosine coefficients.
+ck = fftn(u0)/N;
+c = reduce_cos(ck, Grid.N, Grid.Nc);
+
+% Enforce exact mass.
+c(1) = m0;
+
+% Gradient descent.
+gd_maxit = get_opt(opts, 'gd_maxit', 5000);
+gd_tol = get_opt(opts, 'gd_tol', 1e-3);
+
+[c, gd_resid] = gradient_descent_cos( ...
+    c, eps, eta, Grid, gd_maxit, gd_tol);
+
+% Fixed-mass Newton refinement.
+polish_maxit = get_opt(opts, 'polish_maxit', 100);
+polish_tol = get_opt(opts, 'polish_tol', 1e-8);
+
+[c, polish_resid] = newton_polish_cos( ...
+    c, m0, eps, eta, Grid, polish_maxit, polish_tol);
+
+% Reconstruct physical solution.
+ck = expand_cos(c, Grid.N, Grid.Nc);
+u = real(ifftn(ck*N));
+
+% Calculate energy.
+E = SSAV_FCH_helpers.compute_E_direct( ...
+    u, ck*N, eps, eta, Grid);
+
+% Final steady-state residual.
+mu = compute_mu_cos(c, eps, eta, Grid);
+residual = norm(mu(2:end));
+
+diagnostics.gd_resid = gd_resid;
+diagnostics.polish_resid = polish_resid;
+diagnostics.final_residual = residual;
+diagnostics.mass = mean(u(:));
+diagnostics.energy = E;
+
+fprintf('\nRelaxation complete:\n');
+fprintf('  Mass       = %.10f\n', mean(u(:)));
+fprintf('  Energy     = %.12f\n', E);
+fprintf('  Residual   = %.4e\n', residual);
+
 end

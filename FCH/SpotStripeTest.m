@@ -37,34 +37,80 @@ if ~sst_replot
     m0 = sst_m0;
     N = sst_N;
     d = sst_d;
-    L = [d, d*sqrt(3)];
+    % L = [d, d*sqrt(3)];
     eps = 0.18;     eta = eps^2;
-    Grid = SSAV_FCH_helpers.generate_Grid(L, [N, N], 2);
+
+    load('SpotStripe_OptimalDomains.mat', ...
+     'Lopts','m0','N','eps','eta');
+
+    L_stripe = [Lopts(1), Lopts(1)/sqrt(3)];
+    L_spot  = [Lopts(2), Lopts(2)];
 
     layer = @(s) (1 - tanh(s / (sqrt(2)*eps))) / 2;    % ~1 inside (s < 0), ~0 outside
     frac = (1 - m0) / 2;                    % area fraction of the u ~ -1 phase
-    w = frac * L(1);                        % stripe width
-    R = sqrt(frac * prod(L) / (2*pi));      % spot radius (two spots per cell)
 
-    % spots at the cell centre and at the corners (+-d/2, +-Ly/2)
-    r1 = hypot(Grid.xx, Grid.yy);
-    ddx = Grid.xx - L(1)/2;   ddx = ddx - L(1)*round(ddx/L(1));
-    ddy = Grid.yy - L(2)/2;   ddy = ddy - L(2)*round(ddy/L(2));
+    % ============================================================
+    % STRIPE: optimized domain
+    % ============================================================
+    
+    Grid_stripe = SSAV_FCH_helpers.generate_Grid( ...
+        L_stripe, [N, N], 2);
+    
+    w = frac * L_stripe(1);
+    
+    u0_stripe = 1 - 2*layer(abs(Grid_stripe.xx) - w/2);
+    
+    % Enforce exact mass
+    u0_stripe = u0_stripe - mean(u0_stripe(:)) + m0;
+
+
+    % ============================================================
+    % HEXAGONAL SPOTS: optimized domain
+    % ============================================================
+    
+    Grid_spot = SSAV_FCH_helpers.generate_Grid( ...
+        L_spot, [N, N], 2);
+    
+    % Two spots per periodic cell
+    R = sqrt(frac * prod(L_spot) / (2*pi));
+    
+    % Spot at the cell centre
+    r1 = hypot(Grid_spot.xx, Grid_spot.yy);
+    
+    % Periodically equivalent spot at the corners
+    ddx = Grid_spot.xx - L_spot(1)/2;
+    ddx = ddx - L_spot(1)*round(ddx/L_spot(1));
+    
+    ddy = Grid_spot.yy - L_spot(2)/2;
+    ddy = ddy - L_spot(2)*round(ddy/L_spot(2));
+    
     r2 = hypot(ddx, ddy);
+    
+    u0_spot = 1 - 2*layer(r1 - R) - 2*layer(r2 - R);
+    
+    % Enforce exact mass
+    u0_spot = u0_spot - mean(u0_spot(:)) + m0;
+
 
     names = {'stripe', 'hex spots'};
-    u0s = {1 - 2*layer(abs(Grid.xx) - w/2), ...
-           1 - 2*layer(r1 - R) - 2*layer(r2 - R)};
+    u0s = {u0_stripe, u0_spot};
+    
+    Grids = {Grid_stripe, Grid_spot};
+    
+    Ls = {L_stripe, L_spot};
 
     branches = cell(numel(names), 1);
     for q = 1:numel(names)
         fprintf('\n\n===================== %s =====================\n', names{q});
         u0 = u0s{q} - mean(u0s{q}(:)) + m0;     % force exact mass = m0
+        Grid = Grids{q};
         t_run = tic;
+        opts.relax_only = false;
         [u_vals, E_vals, m_vals, diagnostics] = arclength_FCH_func_2D(u0, m0, eps, eta, Grid);
         branches{q} = struct('name', names{q}, 'u0', u0, 'u_vals', {u_vals}, ...
             'E_vals', E_vals, 'm_vals', m_vals, 'diagnostics', diagnostics, ...
-            'i_start', diagnostics.dec.steps + 1, 'run_time', toc(t_run));
+            'i_start', diagnostics.dec.steps + 1, 'run_time', toc(t_run), ...
+            'L', Ls{q});
     end
 
     % energy of the uniform state u = m, from the same energy routine
@@ -103,7 +149,7 @@ for panel = 1:2
     end
     plot(mm, Ec, 'k-.', 'DisplayName', '$u = m$');
     if panel == 1
-        title(sprintf('$\\epsilon = %.2f$, cell $%.2f \\times %.2f$, $%d^2$', eps, L(1), L(2), N), 'Interpreter', 'latex');
+        % title(sprintf('$\\epsilon = %.2f$, cell $%.2f \\times %.2f$, $%d^2$', eps, L(1), L(2), N), 'Interpreter', 'latex');
     else
         E_all = cell2mat(cellfun(@(b) b.E_vals(:)', branches(:)', 'UniformOutput', false));
         E_lo = min(E_all);
@@ -130,7 +176,7 @@ figure('Position', [100 100 800 560], 'Color', 'w');
 for q = 1:numel(branches)
     b = branches{q};
     subplot(1, 2, q);
-    imagesc([0 2*L(1)], [0 2*L(2)], repmat(b.u_vals{b.i_start}, 2, 2), [-1 1]);
+    imagesc([0 2*Ls{q}(1)], [0 2*Ls{q}(2)], repmat(b.u_vals{b.i_start}, 2, 2), [-1 1]);
     axis image off;
     colorbar;
     title(sprintf('%s, $m = %.2f$, $E = %.5f$', b.name, b.m_vals(b.i_start), b.E_vals(b.i_start)), ...
