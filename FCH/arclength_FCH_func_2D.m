@@ -1,218 +1,132 @@
-function [u_vals, E_vals, m_vals, diag1nostics] = arclength_FCH_func_2D(u0, m0, eps, eta, Grid, opts)
-% ARCLENGTH_FCH_FUNC  Pseudo-arclength continuation of FCH steady states.
-%
-% [u_vals, E_vals, m_vals, diag1nostics] = arclength_FCH_func_2D(u0, m0, eps, eta, Grid)
-% [...] = arclength_FCH_func_2D(u0, m0, eps, eta, Grid, opts)
-%
-% Uses a cosine-only (even-symmetric) representation: u is assumed even
-% about the domain center, so its Fourier coefficients ck are real and
-% palindromic (ck(N+2-j) = ck(j)). The state is stored as the reduced,
-% real vector c = ck(1:N/2+1) of independent cosine amplitudes rather than
-% the full complex ck. This eliminates the translation mode by
-% construction -- du/dx is odd, so translation simply isn't a direction
-% available within the even/cosine subspace -- instead of relying on
-% bordering to paper over it after the fact.
-%
-% Inputs:
-%   u0 - initial profile (physical space, column vector of length N),
-%        typically the SAV time-stepper's output (e.g. Results.uu{end}).
-%        u0 does not need to already be a converged steady state: it is
-%        pre-relaxed here with a semi-implicit gradient descent before
-%        continuation starts (see gradient_descent_cos below), since ANY
-%        spatially constant profile is an *exact* root of compute_mu, and
-%        starting the corrector too far from the true non-trivial branch
-%        can converge it onto that trivial constant branch instead.
-%   m0 - initial mass (target mean value). The branch is continued in
-%        both increasing and decreasing m from this starting point.
-%   eps, eta - FCH parameters (eta1 = eta2 = eta).
-%   Grid - from SSAV_FCH_helpers.generate_Grid, same size as u0; the grid
-%        must have the same number of points in each direction.
-%   opts - optional struct; any field left out takes its default:
-%       ds_max           largest arclength step, as an RMS change of the
-%                        profile (0.01). Larger steps can cut across folds
-%                        and branch points onto other branches.
-%       max_steps        steps per direction (5000)
-%       stability_every  check linear stability at every k-th point (1).
-%                        The check needs the dense Jacobian (and eig);
-%                        0 skips it, so the dense Jacobian is built only
-%                        when the GMRES preconditioner needs refreshing.
-%                        Points without a check get stability 0.
-%
-% Linear solves in the corrector and for the tangent use right-
-% preconditioned GMRES with the matrix-free Jacobian. The preconditioner
-% is the LU factorization of the bordered matrix at an earlier point (see
-% build_preconditioner); it is rebuilt only when GMRES stops converging
-% quickly, or whenever the dense Jacobian is available anyway.
-%
-% Outputs:
-%   u_vals - 1xK cell array of profiles along the combined branch, both
-%            directions spliced together into one continuous sequence
-%            (ordered from the decreasing-m end through to the
-%            increasing-m end).
-%   E_vals - 1xK vector of energies, aligned with u_vals.
-%   m_vals - 1xK vector of masses, aligned with u_vals.
-%   diag1nostics - struct with fields:
-%       gd_resid        residual history from the initial gradient descent
-%       polish_resid    residual history from the fixed-mass Newton polish
-%                       that follows gradient descent (see
-%                       newton_polish_cos below)
-%       t0              initial tangent vector used (increasing-m sign)
-%       stability       1xK vector aligned with m_vals/E_vals: +1 where
-%                       linearly stable under u_t = mu (every eigenvalue
-%                       of the Jacobian, restricted to the
-%                       mass-conserving subspace, has negative real
-%                       part), -1 otherwise, 0 where not checked (see
-%                       opts.stability_every). Only the sign is kept, not
-%                       the full spectrum (see extend_branch below).
-%       inc, dec        per-direction diag1nostic structs from
-%                       extend_branch (stop_reason, steps, final_ds,
-%                       gmres_its, prec_builds)
+function [u_vals, E_vals, m_vals, diagnostics] = ...
+    arclength_FCH_func_2D(u0, m0, eps, eta, Grid, opts)
 
-% eps = 0.1;      eta = eps^2;
+% Pseudo-arclength continuation of 2D FCH steady states with a
+% common domain scaling parameter kappa:
+%
+%       Lx = kappa * L_reference(1)
+%       Ly = kappa * L_reference(2)
+%
+% Unknowns: z = [c; m; p], p = log(kappa).
+%
+% Equations:
+%       mu_cos(c,kappa)(2:end) = 0
+%       c(1) - m = 0
+%       dE/dkappa = 0
+%
+% The original cosine representation and FCH Jacobian are retained.
+% The augmented Jacobian uses finite differences for the new p and
+% energy derivatives.
 
 tic;
 
-% generate grid
-% dim = 2;
-% Lx = 2*pi;      Ly = 2*pi;
-% L = [Lx, Ly];
-% 
-% Nx = size(u0, 2);       Ny = size(u0, 1);
-% % N = [Nx, Ny];
-% 
-% Grid = SSAV_FCH_helpers.generate_Grid(L, [Nx, Ny], dim);
+if nargin < 6
+    opts = struct();
+end
+
 N = prod(Grid.N);
 
 Ncx = Grid.N(1)/2 + 1;
 Ncy = Grid.N(2)/2 + 1;
 
-Grid.Nc = [Ncx, Ncy];       % number of independent cosine (even) Fourier coefficients
+Grid.Nc = [Ncx, Ncy];
+Nc = prod(Grid.Nc);
 
-if nargin < 6, opts = struct(); end
+% Save the reference domain lengths.
+L_reference = Grid.L;
 
-% Weights of the arclength inner product on the reduced coefficients.
-% Each reduced coefficient c(i,j) stands for 1, 2 or 4 entries of the full
-% ck (interior indices are mirrored in each direction), so by Parseval
-%   sum(Grid.wc .* c.^2) = mean((u - mean(u)).^2)
-% with the mean mode c(1) given weight 0: it equals m, which the arclength
-% norm counts separately. One unit of arclength is then an RMS change of 1
-% in the profile (or a change of 1 in m), independent of the grid size.
-% (The previous (1/Nc)*c'*c weighting made the profile part ~Nc times too
-% light, so the arclength constraint was in effect "dm = ds" and did not
-% limit how far the profile could move in one step.)
-w1 = [1; 2*ones(Ncx - 2, 1); 1];
-w2 = [1; 2*ones(Ncy - 2, 1); 1];
-Grid.wc = reshape(w1 * w2', [], 1);
+% Arclength weights for the cosine coefficients.
+w1 = [1; 2*ones(Ncx-2,1); 1];
+w2 = [1; 2*ones(Ncy-2,1); 1];
+
+Grid.wc = reshape(w1*w2',[],1);
 Grid.wc(1) = 0;
 
-ck = fftn(u0) / prod(N);
-c = reduce_cos(ck, Grid.N, Grid.Nc);      % restrict to the cosine (even) subspace
+% Initial Fourier coefficients.
+ck = fftn(u0)/N;
+c = reduce_cos(ck,Grid.N,Grid.Nc);
+c(1) = m0;
 
-% The SAV time-stepper's output may not be relaxed all the way to a
-% genuine non-trivial steady state. That matters here more than it might
-% seem: ANY spatially constant profile is an *exact* root of compute_mu,
-% for every value of the mean -- so if the corrector starts too far from
-% the true non-trivial branch, Newton's iteration can converge onto that
-% trivial constant branch instead (this is the "energy locked at -eta/4"
-% failure mode). Pre-relax with a robust (if slower) gradient descent
-% before handing the profile to Newton.
-gd_maxit = 5000;
-gd_tol = 1e-3;
-[c, gd_resid] = gradient_descent_cos(c, eps, eta, Grid, gd_maxit, gd_tol);
+% Initial relaxation at the original domain size, kappa = 1.
+gd_maxit = get_opt(opts,'gd_maxit',5000);
+gd_tol = get_opt(opts,'gd_tol',1e-3);
 
-% Gradient descent is robust far from a solution but can plateau well
-% short of full convergence -- a genuine limitation of this simple
-% first-order scheme, not a step-count or step-size-floor issue (more
-% iterations or a much smaller minimum step size don't move the plateau
-% at all). Follow up with a plain, fixed-mass Newton polish: it converges
-% much faster once reasonably close, which is exactly the regime
-% gradient descent's plateau should leave us in.
-polish_maxit = 100;
-polish_tol = 1e-8;
-[c, polish_resid] = newton_polish_cos(c, m0, eps, eta, Grid, polish_maxit, polish_tol);
+[c,gd_resid] = gradient_descent_cos( ...
+    c,eps,eta,Grid,gd_maxit,gd_tol);
 
-ck = expand_cos(c, Grid.N, Grid.Nc);
-u = real(ifftn(ck * N));
-m = m0;
+% Fixed-mass Newton polish at the initial domain size.
+polish_maxit = get_opt(opts,'polish_maxit',100);
+polish_tol = get_opt(opts,'polish_tol',1e-8);
 
-E = SSAV_FCH_helpers.compute_E_direct(u, ck*N, eps, eta, Grid);       %#ok<NASGU> initial E(u), unused after this (extend_branch recomputes it)
+[c,polish_resid] = newton_polish_cos( ...
+    c,m0,eps,eta,Grid,polish_maxit,polish_tol);
 
+% Now solve the additional stationarity condition by allowing kappa
+% to vary while holding the initial mass fixed.
+p0 = 0;
 
-% Relaxation-only mode: return without continuation.
-if isfield(opts, 'relax_only') && opts.relax_only
+[c,p0,init_resid] = initialize_augmented_state( ...
+    c,m0,p0,eps,eta,Grid,L_reference,opts);
 
-    u_vals = {u};
-    E_vals = E;
-    m_vals = m0;
-    mu = compute_mu_cos(c,eps,eta,Grid);
+kappa0 = exp(p0);
 
-    diag1nostics = struct( ...
-        'gd_resid', gd_resid, ...
-        'polish_resid', polish_resid, ...
-        'final_residual', norm(mu(2:end)));
+Grid = make_scaled_grid(Grid,L_reference,kappa0);
 
-    return
-end
+ck = expand_cos(c,Grid.N,Grid.Nc);
+u = real(ifftn(N*ck));
 
-% ------------------------------------------------------------------------
-% Initial tangent. A "correct" null-vector from the SVD of the bordered
-% Jacobian is only well-defined when there's a single, clearly-isolated
-% smallest singular value; near clustered near-degenerate points (several
-% modes hovering close to marginal at once) which direction gets picked is
-% numerically fragile, and can carry a built-in bias toward jumping onto
-% the wrong branch on the very first predictor step. A random tangent
-% avoids that particular bias, but being random it can occasionally point
-% toward the wrong nearby branch anyway -- initialize_t instead computes a
-% deterministic tangent from the actual Jacobian at the actual current
-% profile (see its comments), which has neither problem.
-t0 = initialize_t(u, c, eps, eta, Grid);
+% Initial tangent.
+t0 = initialize_augmented_tangent( ...
+    c,m0,p0,eps,eta,Grid,L_reference,opts);
 
-% ------------------------------------------------------------------------
-% Extend the branch in both directions from the same relaxed starting
-% point, then splice the two histories into one continuous array.
+% Continuation parameters.
+ds_start = get_opt(opts,'ds_start',1e-5);
+ds_max = get_opt(opts,'ds_max',0.01);
+max_steps = get_opt(opts,'max_steps',5000);
 
-if nargin < 6, opts = struct(); end
-ds_start = 1E-6;
-ds_max = get_opt(opts, 'ds_max', 0.01);         % in the weighted norm above: RMS profile change per step
-max_steps = get_opt(opts, 'max_steps', 5000);
-stab_every = get_opt(opts, 'stability_every', 1);
-loop_tol = ds_max;          % closed-loop detection threshold (weighted norm): within one step of the start
+m_bounds = get_opt(opts,'m_bounds',[0,1]);
 
-% Two-sided bound: folds can send either direction's branch past either
-% boundary (an "increasing m" branch can fold over and start decreasing,
-% and vice versa), so both directions use the same absolute [0, 1] bound
-% rather than a single direction-specific target.
-m_bounds = [0, 1];
+stab_every = get_opt(opts,'stability_every',0);
 
-fprintf('=== extending in increasing m ===\n');
-[data_inc, uvals_inc, stab_inc, diag1_inc] = extend_branch(c, m, u, t0, eps, eta, Grid, ...
-    ds_start, ds_max, max_steps, m_bounds, loop_tol, stab_every);
+loop_tol = ds_max;
 
-fprintf('=== extending in decreasing m ===\n');
-[data_dec, uvals_dec, stab_dec, diag1_dec] = extend_branch(c, m, u, -t0, eps, eta, Grid, ...
-    ds_start, ds_max, max_steps, m_bounds, loop_tol, stab_every);
+fprintf('\n=== Extending in increasing tangent direction ===\n');
 
-% Splice: reversed decreasing branch (from its far end back to the shared
-% starting point) followed by the increasing branch forward from the
-% start (the starting point itself is dropped from the second half since
-% it's already the last column of the first half).
-data = [fliplr(data_dec), data_inc(:, 2:end)];
-u_vals = [fliplr(uvals_dec), uvals_inc(2:end)];
-stability = [fliplr(stab_dec), stab_inc(2:end)];
+[data_inc,u_inc,stab_inc,diag_inc] = extend_augmented_branch( ...
+    c,m0,p0,u,t0,eps,eta,Grid,L_reference, ...
+    ds_start,ds_max,max_steps,m_bounds,loop_tol,stab_every,opts);
 
-m_vals = data(1, :);
-E_vals = data(2, :);
+fprintf('\n=== Extending in decreasing tangent direction ===\n');
 
-diag1nostics = struct( ...
-    'gd_resid', gd_resid, ...
-    'polish_resid', polish_resid, ...
-    't0', t0, ...
-    'stability', stability, ...
-    'inc', diag1_inc, ...
-    'dec', diag1_dec);
+[data_dec,u_dec,stab_dec,diag_dec] = extend_augmented_branch( ...
+    c,m0,p0,u,-t0,eps,eta,Grid,L_reference, ...
+    ds_start,ds_max,max_steps,m_bounds,loop_tol,stab_every,opts);
 
-elapsedTime = toc;
-disp(['Continuation run time:', num2str(elapsedTime), ' seconds.']);
+% Splice both directions.
+data = [fliplr(data_dec),data_inc(:,2:end)];
+
+u_vals = [fliplr(u_dec),u_inc(2:end)];
+stability = [fliplr(stab_dec),stab_inc(2:end)];
+
+m_vals = data(1,:);
+E_vals = data(2,:);
+kappa_vals = data(3,:);
+
+init_resid = [];
+
+diagnostics = struct( ...
+    'gd_resid',gd_resid, ...
+    'polish_resid',polish_resid, ...
+    'initial_augmented_resid',init_resid, ...
+    't0',t0, ...
+    'kappa',kappa_vals, ...
+    'Lx',L_reference(1)*kappa_vals, ...
+    'Ly',L_reference(2)*kappa_vals, ...
+    'stability',stability, ...
+    'inc',diag_inc, ...
+    'dec',diag_dec);
+
+fprintf('\nContinuation completed in %.3f seconds.\n',toc);
 
 end
 
@@ -379,29 +293,6 @@ end
 
 c = real(A(:));
 
-% ck_derot = ck_full .* phase;
-% 
-% c = real(ck_derot(1:Nc(1), 1:Nc(2)));
-% 
-% for i = 1:Nc(1)
-%     for j = 1:Nc(2)
-% 
-%         ix = N(1) - i + 2;
-%         iy = N(2) - j + 2;
-% 
-%         if i > 1 && i < Nc(1)
-%             c(i,j) = real(0.5*(ck_derot(i,j) + ck_derot(ix,j)));
-%         end
-% 
-%         if j > 1 && j < Nc(2)
-%             c(i,j) = real(0.5*(c(i,j) + ck_derot(i,iy)));
-%         end
-% 
-%     end
-% end
-% 
-% c = c(:);
-
 end
 
 function C = reduce_cos_batch(CK, N, Nc)
@@ -478,31 +369,8 @@ for first = 1:batch_size:Nc
 
 end
 
-% for i = 1:Nc
-%     e(i) = 1;
-%     col = fch_jac_cos(u, e, eps, eta, Grid);
-%     J(:,i) = col(:);
-%     e(i) = 0;
-% end
 end
 
-function J = fch_jac_matrix_cos_old(u, c, eps, eta, Grid)
-% Dense (N/2+1)x(N/2+1) real Jacobian in the reduced cosine basis.
-
-Nc = prod(Grid.Nc);
-J = zeros(Nc, Nc);
-
-e = zeros(Nc, 1);
-
-
-for i = 1:Nc
-    e(i) = 1;
-    col = fch_jac_cos(u, e, eps, eta, Grid);
-    J(:,i) = col(:);
-    e(i) = 0;
-end
-
-end
 
 function CK = expand_cos_batch(C, N, Nc)
 % C: Nc(1)*Nc(2) x batch_size
@@ -752,332 +620,30 @@ end
 
 end
 
-function [data_out, u_vals_out, stability_out, diag1] = extend_branch(c, m, u, t, eps, eta, Grid, ...
-    ds_start, ds_max, max_steps, m_bounds, loop_tol, stab_every)
-% Extends the FCH continuation branch from (c, m) along tangent t.
-%
-% Arclength is measured in the weighted norm
-%   ||(c, m)||^2 = sum(Grid.wc .* c.^2) + m^2  =  mean((u - m)^2) + m^2
-% (see Grid.wc in the main function), so ds is an RMS change of the profile.
-%
-% Step size is adaptive, keyed off how many Newton iterations the
-% corrector needed:
-%   - if the corrector fails to converge within its iteration cap, the
-%     step is REJECTED: ds is quartered and the same predictor/corrector
-%     is retried from the last accepted point (never advances on a
-%     failed step);
-%   - on an accepted step, ds grows after a fast (<=3 iteration)
-%     convergence, shrinks after a slow (>=10 iteration) one, and is left
-%     alone in between.
-%
-% A converged Newton step is also rejected (same quarter-ds retry as an
-% outright failure) if the actual displacement is wildly disproportionate
-% to what was requested/recently seen -- severe local ill-conditioning can
-% let Newton converge to a technically-valid but physically wrong root
-% (i.e. the wrong branch), and this can happen anywhere along the branch,
-% not just where the history so far has been badly behaved.
-%
-% Stops when:
-%   - m leaves [m_bounds(1), m_bounds(2)] -- folds can send either
-%     direction's branch past either boundary (an "increasing m" branch
-%     can fold over and start decreasing, and vice versa), so this is
-%     checked as an absolute two-sided bound, not relative to which
-%     direction we started extending in, or
-%   - the branch closes into a loop: the current (c, m) state comes back
-%     within loop_tol of the starting point, after having moved at least
-%     4*loop_tol away from it first (so this can't fire immediately), or
-%   - max_steps is reached, or
-%   - ds underflows while retrying a rejected step (a robustness stop), or
-%   - the tangent solve fails even with a fresh preconditioner.
-%
-% stability_out is a 1xK vector aligned with data_out's columns: +1 where
-% the point is linearly stable under the mass-conserving flow u_t = mu
-% (every eigenvalue of the Jacobian, restricted to the mass-conserving
-% subspace J(2:end,2:end), has negative real part), -1 otherwise, 0 where
-% it was not checked (only every stab_every-th point is; 0 = never). Just
-% the sign is kept, not the full spectrum, to keep this cheap to store.
-%
-% diag1 is a struct with fields stop_reason (string), steps (number of
-% accepted steps taken), final_ds (ds at the point extension stopped),
-% gmres_its (total GMRES iterations) and prec_builds (preconditioner
-% factorizations).
+function y = G_matrix_free(v, S, u, Grid, Nc, t, kappa, eps, eta)
 
-N = prod(Grid.N);
-Nc = prod(Grid.Nc);
-ck = expand_cos(c, Grid.N, Grid.Nc);
-E = SSAV_FCH_helpers.compute_E_direct(u, ck*N, eps, eta, Grid);
-data_out = [m; E];
-u_vals_out = cell(1, 1);
-u_vals_out{1} = u;
-
-J0 = fch_jac_matrix_cos(u, c, eps, eta, Grid);
-stability_out = 2*all(real(eig(J0(2:end,2:end))) < 0) - 1;
-
-% corrector settings (see the corrector loop below)
-res_tol = 1e-8;         % converged when norm(b) < res_tol
-newton_max = 12;        % iterations before the step is rejected
-gm.restart = 40;        % GMRES iterations before the preconditioner is rebuilt
-gm.tol = 1e-7;          % GMRES relative residual
-gm.stale_its = 10;      % a solve needing more iterations marks the preconditioner stale
-P = build_preconditioner(J0, t, Grid);     % from the dense Jacobian at the start
-n_gmres = 0;
-n_builds = 1;
-
-c0 = c;
-m0 = m;
-ds = ds_start;
-ds_min = ds_start * 1e-2;
-s_accum = 0;
-left_start = false;     % set once the branch has moved 4*loop_tol away from the start
-prev_disp = NaN;    % no reference displacement yet for the very first step
-
-diag1.stop_reason = 'max_steps_reached';    % default; overridden below if
-diag1.steps = max_steps;                    % something else stops us first
-diag1.final_ds = ds;
-
-for step = 1:max_steps
-
-    accepted = false;
-    while ~accepted
-
-        % predictor
-        c_curr = c + ds * t(1:end-1);
-        m_curr = m + ds * t(end);
-        ck_curr = expand_cos(c_curr, Grid.N, Grid.Nc);
-        u_curr = real(ifftn(ck_curr * N));
-
-        % corrector: Newton on the bordered system, with the linear solves
-        % done by preconditioned GMRES (solve_bordered below).
-        %   - A step counts as converged only when the residual norm(b) is
-        %     below res_tol.
-        %   - Each Newton update is damped by a backtracking line search
-        %     (alpha = 1, 1/2, 1/4, ...) until norm(b) decreases.
-        %   - It fails (-> rejected step and smaller ds, below) when GMRES
-        %     fails even with a freshly built preconditioner, the line
-        %     search cannot reduce norm(b), or newton_max iterations have
-        %     been used.
-        its = 0;
-        success = false;
-        S_curr = fch_jac_prep(u_curr, eps, eta, Grid);
-        b = bordered_residual(c_curr, m_curr, c, m, t, ds, eps, eta, Grid);
-
-        while true
-
-            bnorm = norm(b);
-
-            if ~isfinite(bnorm)
-                break       % reject the step
-            end
-
-            if bnorm < res_tol
-                success = true;
-                break
-            end
-
-            if its >= newton_max
-                break       % too slow: reject the step
-            end
-
-            Gop = @(v) G_matrix_free(v, S_curr, Grid, Nc, t);
-            build_J = @() fch_jac_matrix_cos(u_curr, c_curr, eps, eta, Grid);
-            [dx, P, ok, nlin, nb] = solve_bordered(Gop, -b, P, build_J, t, Grid, gm);
-            n_gmres = n_gmres + nlin;
-            n_builds = n_builds + nb;
-            if ~ok
-                fprintf('  GMRES failed at step %d, Newton iteration %d\n', step, its);
-                break       % reject the step
-            end
-
-            % backtracking line search on norm(b)
-            alpha = 1;
-            line_search_ok = false;
-            for ls = 1:12
-                c_trial = c_curr + alpha*dx(1:Nc);
-                m_trial = m_curr + alpha*dx(end);
-                b_trial = bordered_residual(c_trial, m_trial, c, m, t, ds, eps, eta, Grid);
-                if norm(b_trial) < bnorm
-                    line_search_ok = true;
-                    break
-                end
-                alpha = alpha / 2;
-            end
-
-            if ~line_search_ok
-                fprintf('  Line search failed at step %d, Newton iteration %d\n', step, its);
-                break       % reject the step
-            end
-
-            c_curr = c_trial;
-            m_curr = m_trial;
-            b = b_trial;
-            u_curr = real(ifftn(expand_cos(c_curr, Grid.N, Grid.Nc) * N));
-            S_curr = fch_jac_prep(u_curr, eps, eta, Grid);
-            its = its + 1;
-
-        end
-
-        % Even when Newton nominally converges, severe local
-        % ill-conditioning can let it converge onto a completely
-        % different (wrong) branch instead of the intended nearby point.
-        % Warning sign: the actual displacement is wildly disproportionate
-        % to the requested ds / the last accepted step's displacement
-        % (whichever is larger, so this doesn't false-positive right after
-        % ds has legitimately grown). Iteration count alone isn't used
-        % here -- near a fold, genuinely correct convergence can just take
-        % many iterations, so that on its own isn't a reliable sign of
-        % having landed on the wrong branch. A large jump is treated as a
-        % rejected step, exactly like an outright convergence failure.
-        this_disp = sqrt(sum(Grid.wc .* (c_curr - c).^2) + (m_curr - m)^2);
-        jump_ref = max(ds, prev_disp);
-        suspicious = success && ~isnan(prev_disp) && this_disp > 10*jump_ref;
-
-        if success && ~suspicious
-            accepted = true;
-            prev_disp = this_disp;
-        else
-            if suspicious
-                fprintf(['  extend_branch: rejecting suspicious step at step %d ' ...
-                    '(its=%d, disp=%e vs ref=%e) -- likely branch switch\n'], ...
-                    step, its, this_disp, jump_ref);
-            end
-            
-            % Newton failed to converge within the iteration cap, or the
-            % step looked suspicious above -- reject the step (don't
-            % advance), shrink ds, and retry from the same last-accepted
-            % point.
-            ds = ds / 4;
-            if ds < ds_min
-                fprintf('  extend_branch: ds underflowed at step %d -- stopping\n', step);
-                diag1.stop_reason = 'ds_underflow';
-                diag1.steps = step - 1;
-                diag1.final_ds = ds;
-                diag1.gmres_its = n_gmres;
-                diag1.prec_builds = n_builds;
-                return
-            end
-        end
-    end
-
-    % commit the accepted step
-    c = c_curr;
-    ck = expand_cos(c, Grid.N, Grid.Nc);
-    u = u_curr;
-    m = m_curr;
-    s_accum = s_accum + ds;
-
-    E = SSAV_FCH_helpers.compute_E_direct(u, ck * N, eps, eta, Grid);
-    data_out = [data_out, [m; E]];
-    u_vals_out{end+1} = u; %#ok<AGROW>
-
-    % Dense Jacobian at the accepted point, only where it is needed: for
-    % the stability check (every stab_every-th point), or because the
-    % preconditioner has gone stale. Either way it then refreshes the
-    % preconditioner, with the arclength row of the tangent system below.
-    check_stab = stab_every > 0 && mod(step, stab_every) == 0;
-    J_acc = [];
-    if check_stab || P.stale
-        J_acc = fch_jac_matrix_cos(u, c, eps, eta, Grid);
-        P = build_preconditioner(J_acc, t, Grid);
-        n_builds = n_builds + 1;
-    end
-    if check_stab
-        is_stable = all(real(eig(J_acc(2:end,2:end))) < 0);
-        stability_out(end+1) = 2*is_stable - 1; %#ok<AGROW>
-    else
-        stability_out(end+1) = 0; %#ok<AGROW>  not checked
-    end
-
-    % Adaptive step-size control based on how many Newton iterations it
-    % took, graduated rather than a hard binary grow/shrink -- a step that
-    % converges in 9 iterations is "successful but slower than ideal" and
-    % should ease off gently, not get treated the same as one that took 4,
-    % nor get the same sharp cut as one that took 15. The harshest cuts
-    % are reserved for genuine non-convergence, handled separately above
-    % (reject-and-quarter-ds retry).
-    if its <= 3
-        ds = min(ds * 1.5, ds_max);     % fast convergence -> grow
-    elseif its <= 6
-        % comfortably within the normal range -- leave ds alone
-    elseif its <= 9
-        ds = max(ds * 0.75, ds_min);    % converging, but slower than ideal
-    else
-        ds = max(ds * 0.5, ds_min);     % slow convergence -> shrink more
-    end
-
-    if mod(step, 100) == 0
-        fprintf('  step %5d: m=%.6f  E=%.6f  its=%3d  ds=%e\n', step, m, E, its, ds);
-    end
-
-    % stop if m has left [m_bounds(1), m_bounds(2)] -- checked as an
-    % absolute two-sided bound (not relative to m0/which direction we
-    % started extending in), since a fold can send either direction's
-    % branch past either boundary.
-    if m <= m_bounds(1) || m >= m_bounds(2)
-        fprintf('  extend_branch: m left [%.4f, %.4f] (m=%.6f) at step %d\n', ...
-            m_bounds(1), m_bounds(2), m, step);
-        diag1.stop_reason = 'm_bound_reached';
-        diag1.steps = step;
-        diag1.final_ds = ds;
-        break
-    end
-
-    % stop if the branch has closed into a loop back to the start:
-    % same weighted norm as the steps, and armed once the branch has moved
-    % 4*loop_tol away (a fixed arclength threshold before testing can be
-    % longer than one lap, so a short loop ran around more than once)
-    dist_to_start = sqrt(sum(Grid.wc .* (c - c0).^2) + (m - m0)^2);
-    left_start = left_start || dist_to_start > 4*loop_tol;
-    if left_start
-        if dist_to_start < loop_tol
-            fprintf('  extend_branch: closed loop detected at step %d (dist to start=%e, s=%.4f)\n', ...
-                step, dist_to_start, s_accum);
-            diag1.stop_reason = 'closed_loop';
-            diag1.steps = step;
-            diag1.final_ds = ds;
-            break
-        end
-    end
-
-    % update tangent: solve the bordered system (physics rows, mass row,
-    % and the old tangent as arclength row) with right-hand side e_end,
-    % by GMRES at the accepted point
-    Gop = @(v) G_matrix_free(v, S_curr, Grid, Nc, t);
-    build_J = @() fch_jac_matrix_cos(u, c, eps, eta, Grid);
-    [t_new, P, ok, nlin, nb] = solve_bordered(Gop, [zeros(Nc, 1); 1], P, build_J, t, Grid, gm);
-    n_gmres = n_gmres + nlin;
-    n_builds = n_builds + nb;
-    if ~ok
-        fprintf('  extend_branch: tangent solve failed at step %d -- stopping\n', step);
-        diag1.stop_reason = 'tangent_failed';
-        diag1.steps = step;
-        diag1.final_ds = ds;
-        break
-    end
-    t = t_new / sqrt(sum(Grid.wc .* t_new(1:end-1).^2) + t_new(end)^2);
-
-end
-
-if strcmp(diag1.stop_reason, 'max_steps_reached')
-    diag1.final_ds = ds;
-end
-diag1.gmres_its = n_gmres;
-diag1.prec_builds = n_builds;
-
-end
-
-function y = G_matrix_free(v, S, Grid, Nc, t)
-% Bordered Jacobian times v = [dc; dm]: physics rows J(2:end,:)*dc, the
-% mass row dc(1) - dm, and the weighted arclength row. S is the base-state
-% data from fch_jac_prep.
-
+% Unknown perturbations
 dc = v(1:Nc);
-dm = v(end);
+dm = v(Nc+1);
+dk = v(Nc+2);
 
+% Original FCH Jacobian
 q = fch_jac_apply(S, dc, Grid);
 
+% Profile perturbation in physical space
+vc_full = expand_cos(dc, Grid.N, Grid.Nc);
+dv = real(ifftn(prod(Grid.N)*vc_full));
+
+% Energy stationarity Jacobian
+[~, Gv, Gkk] = energy_kappa_jac( ...
+    u, dv, kappa, eps, eta, Grid);
+
+% Augmented Jacobian-vector product
 y = [q(2:end);
-     dc(1) - dm;
-     sum(Grid.wc .* t(1:Nc) .* dc) + t(end)*dm];
+     dc(1)-dm;
+     Gv + Gkk*dk;
+     sum(Grid.wc .* t(1:Nc).*dc) ...
+       + t(Nc+1)*dm + t(Nc+2)*dk];
 
 end
 
@@ -1113,28 +679,50 @@ Hv = reduce_cos(-Grid.k2.*Hv, Grid.N, Grid.Nc);
 
 end
 
-function b = bordered_residual(c_try, m_try, c, m, t, ds, eps, eta, Grid)
-% Residual of the bordered system at (c_try, m_try): physics rows, mass
-% row, and the arclength condition relative to the last accepted (c, m).
+function b = bordered_residual(c_try, m_try, kappa_try, ...
+    c, m, kappa, t, ds, eps, eta, Grid)
 
 Nc = numel(c);
+N = prod(Grid.N);
+
+% Reconstruct profile
+ck = expand_cos(c_try, Grid.N, Grid.Nc);
+u = real(ifftn(ck*N));
+
+% Original FCH equations
 F = compute_mu_cos(c_try, eps, eta, Grid);
+
+% Energy stationarity equation
+Gk = energy_kappa_jac(u, zeros(size(u)), ...
+    kappa_try, eps, eta, Grid);
+Gk = Gk(1);
+
+% Augmented arclength condition
+arc = sum(Grid.wc .* t(1:Nc) .* (c_try-c)) ...
+      + t(Nc+1)*(m_try-m) ...
+      + t(Nc+2)*(kappa_try-kappa) - ds;
+
 b = [F(2:end);
-     c_try(1) - m_try;
-     sum(Grid.wc .* t(1:Nc) .* (c_try - c)) + (m_try - m)*t(end) - ds];
+     c_try(1)-m_try;
+     Gk;
+     arc];
 
 end
 
-function P = build_preconditioner(J, t, Grid)
-% LU factorization of the bordered matrix built from a dense Jacobian J
-% and tangent t. The bordered matrix stays nonsingular at folds, so this
-% preconditioner needs no special case there.
+function P = build_preconditioner(J, Gc, Gkk, t, Grid)
 
-Nc = size(J, 1);
-e1 = zeros(1, Nc);   e1(1) = 1;
-P.dec = decomposition([J(2:end,:), zeros(Nc-1, 1);
-                       e1,          -1;
-                       (Grid.wc .* t(1:Nc))', t(end)]);
+Nc = size(J,1);
+
+e1 = zeros(1,Nc);
+e1(1) = 1;
+
+% Augmented bordered Jacobian
+A = [J(2:end,:), zeros(Nc-1,2);
+     e1, -1, 0;
+     Gc, 0, Gkk;
+     (Grid.wc .* t(1:Nc))', t(Nc+1), t(Nc+2)];
+
+P.dec = decomposition(A);
 P.stale = false;
 
 end
@@ -1160,7 +748,7 @@ for attempt = 1:2
         return
     end
     if attempt == 1
-        P = build_preconditioner(build_J(), t, Grid);
+        P = build_preconditioner(build_J(), Gc, Gkk, t, Grid);
         nbuilds = nbuilds + 1;
     end
 end
@@ -1176,64 +764,546 @@ else
 end
 end
 
-function [u, E, diagnostics] = relax_FCH_func_2D( ...
-    u0, m0, eps, eta, Grid, opts)
-% RELAX_FCH_FUNC_2D
-% Relax an initial FCH profile to a steady state at fixed mass.
-% Does NOT perform pseudo-arclength continuation.
 
-if nargin < 6
-    opts = struct();
+function GridK = make_scaled_grid(Grid,L_reference,kappa)
+
+L_current = kappa*L_reference;
+
+GridK = SSAV_FCH_helpers.generate_Grid( ...
+    L_current,Grid.N,2);
+
+GridK.Nc = Grid.Nc;
+GridK.wc = Grid.wc;
+
 end
 
+
+function [E,Ekappa] = compute_E_kappa( ...
+    u,uhat,eps,eta,Grid,kappa)
+
+[F,dF,~] = SSAV_FCH_helpers.compute_F(u,0);
+
+ux = real(ifft2(-1i*Grid.kxx.*uhat));
+uy = real(ifft2(-1i*Grid.kyy.*uhat));
+
+% Retain the original energy convention.
+lap_u = real(ifft2(-Grid.k.^2.*uhat));
+
+q = -eps^2*lap_u + dF;
+
+E_density = 0.5*q.^2 ...
+    - eta*(0.5*eps^2*(ux.^2+uy.^2)+F);
+
+E = mean(E_density,'all');
+
+% Partial derivative at fixed Fourier coefficients.
+Ekappa = (eps^2/kappa)*mean( ...
+    2*q.*lap_u + eta*(ux.^2+uy.^2),'all');
+
+end
+
+
+function [E,Ekappa,u,ck] = evaluate_augmented_state( ...
+    c,p,eps,eta,Grid,L_reference)
+
+kappa = exp(p);
+
+GridK = make_scaled_grid(Grid,L_reference,kappa);
+
+ck = expand_cos(c,Grid.N,Grid.Nc);
+
 N = prod(Grid.N);
+uhat = N*ck;
+u = real(ifftn(uhat));
 
-Ncx = Grid.N(1)/2 + 1;
-Ncy = Grid.N(2)/2 + 1;
-Grid.Nc = [Ncx, Ncy];
+[E,Ekappa] = compute_E_kappa( ...
+    u,uhat,eps,eta,GridK,kappa);
 
-% Convert initial condition to reduced cosine coefficients.
-ck = fftn(u0)/N;
-c = reduce_cos(ck, Grid.N, Grid.Nc);
+end
 
-% Enforce exact mass.
-c(1) = m0;
 
-% Gradient descent.
-gd_maxit = get_opt(opts, 'gd_maxit', 5000);
-gd_tol = get_opt(opts, 'gd_tol', 1e-3);
+function [mu,Ekappa,E] = augmented_physics( ...
+    c,p,eps,eta,Grid,L_reference)
 
-[c, gd_resid] = gradient_descent_cos( ...
-    c, eps, eta, Grid, gd_maxit, gd_tol);
+kappa = exp(p);
+GridK = make_scaled_grid(Grid,L_reference,kappa);
 
-% Fixed-mass Newton refinement.
-polish_maxit = get_opt(opts, 'polish_maxit', 100);
-polish_tol = get_opt(opts, 'polish_tol', 1e-8);
+ck = expand_cos(c,Grid.N,Grid.Nc);
 
-[c, polish_resid] = newton_polish_cos( ...
-    c, m0, eps, eta, Grid, polish_maxit, polish_tol);
+N = prod(Grid.N);
+u = real(ifftn(N*ck));
 
-% Reconstruct physical solution.
-ck = expand_cos(c, Grid.N, Grid.Nc);
-u = real(ifftn(ck*N));
+mu = compute_mu_cos(c,eps,eta,GridK);
 
-% Calculate energy.
-E = SSAV_FCH_helpers.compute_E_direct( ...
-    u, ck*N, eps, eta, Grid);
+[E,Ekappa] = compute_E_kappa( ...
+    u,N*ck,eps,eta,GridK,kappa);
 
-% Final steady-state residual.
-mu = compute_mu_cos(c, eps, eta, Grid);
-residual = norm(mu(2:end));
+end
 
-diagnostics.gd_resid = gd_resid;
-diagnostics.polish_resid = polish_resid;
-diagnostics.final_residual = residual;
-diagnostics.mass = mean(u(:));
-diagnostics.energy = E;
+function [c,p,resid_hist] = initialize_augmented_state( ...
+    c,m,p,eps,eta,Grid,L_reference,opts)
 
-fprintf('\nRelaxation complete:\n');
-fprintf('  Mass       = %.10f\n', mean(u(:)));
-fprintf('  Energy     = %.12f\n', E);
-fprintf('  Residual   = %.4e\n', residual);
+Nc = numel(c);
+
+maxit = get_opt(opts,'augmented_init_maxit',30);
+tol = get_opt(opts,'augmented_init_tol',1e-8);
+
+fd_step = get_opt(opts,'fd_step',1e-5);
+
+c(1) = m;
+resid_hist = zeros(maxit,1);
+
+for it = 1:maxit
+
+    [mu,Ekappa] = augmented_physics( ...
+        c,p,eps,eta,Grid,L_reference);
+
+    R = [mu(2:end);Ekappa];
+
+    resid_hist(it) = norm(R);
+
+    fprintf('Initial augmented Newton %3d: residual = %.3e, kappa = %.8f\n', ...
+        it,resid_hist(it),exp(p));
+
+    if resid_hist(it) < tol
+        resid_hist = resid_hist(1:it);
+        return
+    end
+
+    % Unknowns are c(2:end) and p.
+    x = [c(2:end);p];
+
+    J = finite_difference_jacobian( ...
+        @(xx) initial_residual(xx,c,m,eps,eta,Grid,L_reference), ...
+        x,fd_step);
+
+    dx = -J\R;
+
+    % Backtracking.
+    alpha = 1;
+    accepted = false;
+
+    for ls = 1:12
+
+        xtrial = x + alpha*dx;
+
+        ctrial = c;
+        ctrial(2:end) = xtrial(1:end-1);
+        ctrial(1) = m;
+
+        ptrial = xtrial(end);
+
+        [mut,Et] = augmented_physics( ...
+            ctrial,ptrial,eps,eta,Grid,L_reference);
+
+        Rt = [mut(2:end);Et];
+
+        if norm(Rt) < norm(R)
+            c = ctrial;
+            p = ptrial;
+            accepted = true;
+            break
+        end
+
+        alpha = alpha/2;
+    end
+
+    if ~accepted
+        error(['Initial augmented Newton failed its line search. ', ...
+               'Try a better initial profile or a different initial domain size.']);
+    end
+
+end
+
+error('Initial augmented Newton did not converge.');
+
+end
+
+
+function R = initial_residual(x,c_template,m,eps,eta,Grid,L_reference)
+
+c = c_template;
+c(1) = m;
+c(2:end) = x(1:end-1);
+
+p = x(end);
+
+[mu,Ekappa] = augmented_physics( ...
+    c,p,eps,eta,Grid,L_reference);
+
+R = [mu(2:end);Ekappa];
+
+end
+
+
+function t = initialize_augmented_tangent( ...
+    c,m,p,eps,eta,Grid,L_reference,opts)
+
+Nc = numel(c);
+fd_step = get_opt(opts,'fd_step',1e-5);
+
+GridK = make_scaled_grid(Grid,L_reference,exp(p));
+
+ck = expand_cos(c,Grid.N,Grid.Nc);
+u = real(ifftn(prod(Grid.N)*ck));
+
+Jmu = fch_jac_matrix_cos(u,c,eps,eta,GridK);
+
+% Derivative of mu with respect to p.
+hp = fd_step;
+[~, mup] = augmented_physics(c,p+hp,eps,eta,Grid,L_reference);
+[~, mum] = augmented_physics(c,p-hp,eps,eta,Grid,L_reference);
+
+mu_p = (mup-mum)/(2*hp);
+
+% Derivatives of E_kappa with respect to c and p.
+energy_c = zeros(1,Nc);
+
+for j = 1:Nc
+    h = fd_step*max(1,abs(c(j)));
+
+    cp = c;
+    cm = c;
+
+    cp(j) = cp(j)+h;
+    cm(j) = cm(j)-h;
+
+    [~,Ep] = augmented_physics(cp,p,eps,eta,Grid,L_reference);
+    [~,Em] = augmented_physics(cm,p,eps,eta,Grid,L_reference);
+
+    energy_c(j) = (Ep-Em)/(2*h);
+end
+
+[~,Ep] = augmented_physics(c,p+hp,eps,eta,Grid,L_reference);
+[~,Em] = augmented_physics(c,p-hp,eps,eta,Grid,L_reference);
+
+energy_p = (Ep-Em)/(2*hp);
+
+% Unknown ordering: [c; m; p].
+B = [Jmu(2:end,:), zeros(Nc-1,1), mu_p(2:end);
+     unit_row(Nc,1), -1, 0;
+     energy_c, 0, energy_p];
+
+[~,~,V] = svd(B);
+
+t = V(:,end);
+
+% Orient tangent toward increasing mass if possible.
+if t(Nc+1) < 0
+    t = -t;
+end
+
+t = normalize_augmented_tangent(t,Grid);
+
+end
+
+
+function J = augmented_jacobian(c,m,p,eps,eta,Grid,L_reference,opts)
+
+Nc = numel(c);
+fd_step = get_opt(opts,'fd_step',1e-5);
+
+GridK = make_scaled_grid(Grid,L_reference,exp(p));
+
+ck = expand_cos(c,Grid.N,Grid.Nc);
+u = real(ifftn(prod(Grid.N)*ck));
+
+% Analytic Jacobian with respect to c for the steady-state equations.
+Jmu = fch_jac_matrix_cos(u,c,eps,eta,GridK);
+
+% Finite difference in p for the steady-state equations.
+hp = fd_step;
+
+mup = augmented_physics(c,p+hp,eps,eta,Grid,L_reference);
+mum = augmented_physics(c,p-hp,eps,eta,Grid,L_reference);
+
+mu_p = (mup-mum)/(2*hp);
+
+% Energy-stationarity row.
+energy_c = zeros(1,Nc);
+
+for j = 1:Nc
+
+    h = fd_step*max(1,abs(c(j)));
+
+    cp = c;
+    cm = c;
+
+    cp(j) = cp(j)+h;
+    cm(j) = cm(j)-h;
+
+    [~,Ep] = augmented_physics(cp,p,eps,eta,Grid,L_reference);
+    [~,Em] = augmented_physics(cm,p,eps,eta,Grid,L_reference);
+
+    energy_c(j) = (Ep-Em)/(2*h);
+
+end
+
+[~,Ep] = augmented_physics(c,p+hp,eps,eta,Grid,L_reference);
+[~,Em] = augmented_physics(c,p-hp,eps,eta,Grid,L_reference);
+
+energy_p = (Ep-Em)/(2*hp);
+
+% Physical augmented Jacobian, ordering [c; m; p].
+J = [Jmu(2:end,:), zeros(Nc-1,1), mu_p(2:end);
+     unit_row(Nc,1), -1, 0;
+     energy_c, 0, energy_p];
+
+end
+
+
+function r = unit_row(n,j)
+
+r = zeros(1,n);
+r(j) = 1;
+
+end
+
+
+function t = normalize_augmented_tangent(t,Grid)
+
+Nc = numel(Grid.wc);
+
+t = t/sqrt( ...
+    sum(Grid.wc.*t(1:Nc).^2) ...
+    + t(Nc+1)^2 + t(Nc+2)^2);
+
+end
+
+
+function [data_out,u_out,stability_out,diag1] = ...
+    extend_augmented_branch(c,m,p,u,t,eps,eta,Grid,L_reference, ...
+    ds_start,ds_max,max_steps,m_bounds,loop_tol,stab_every,opts)
+
+N = prod(Grid.N);
+Nc = numel(c);
+
+[E,~,~,~] = evaluate_augmented_state( ...
+    c,p,eps,eta,Grid,L_reference);
+
+data_out = [m;E;exp(p)];
+u_out = {u};
+
+stability_out = 0;
+
+c0 = c;
+m0 = m;
+p0 = p;
+
+ds = ds_start;
+ds_min = ds_start*1e-2;
+
+res_tol = get_opt(opts,'corrector_tol',1e-8);
+newton_max = get_opt(opts,'corrector_maxit',12);
+
+diag1.stop_reason = 'max_steps_reached';
+diag1.steps = 0;
+diag1.final_ds = ds;
+
+left_start = false;
+
+for step = 1:max_steps
+
+    accepted = false;
+
+    while ~accepted
+
+        % Predictor.
+        ctry = c + ds*t(1:Nc);
+        mtry = m + ds*t(Nc+1);
+        ptry = p + ds*t(Nc+2);
+
+        % Corrector.
+        success = false;
+
+        for it = 1:newton_max
+
+            [mut,Ekt] = augmented_physics( ...
+                ctry,ptry,eps,eta,Grid,L_reference);
+
+            R = [mut(2:end);
+                 ctry(1)-mtry;
+                 Ekt;
+                 sum(Grid.wc.*t(1:Nc).*(ctry-c)) ...
+                   + t(Nc+1)*(mtry-m) ...
+                   + t(Nc+2)*(ptry-p)-ds];
+
+            if norm(R) < res_tol
+                success = true;
+                break
+            end
+
+            Jphys = augmented_jacobian( ...
+                ctry,mtry,ptry,eps,eta,Grid,L_reference,opts);
+
+            Jarc = [Grid.wc.*t(1:Nc);t(Nc+1);t(Nc+2)]';
+
+            J = [Jphys;Jarc];
+
+            dx = -J\R;
+
+            alpha = 1;
+            line_ok = false;
+
+            for ls = 1:12
+
+                cc = ctry + alpha*dx(1:Nc);
+                mm = mtry + alpha*dx(Nc+1);
+                pp = ptry + alpha*dx(Nc+2);
+
+                [muc,Ekc] = augmented_physics( ...
+                    cc,pp,eps,eta,Grid,L_reference);
+
+                Rc = [muc(2:end);
+                      cc(1)-mm;
+                      Ekc;
+                      sum(Grid.wc.*t(1:Nc).*(cc-c)) ...
+                        + t(Nc+1)*(mm-m) ...
+                        + t(Nc+2)*(pp-p)-ds];
+
+                if norm(Rc) < norm(R)
+                    ctry = cc;
+                    mtry = mm;
+                    ptry = pp;
+                    line_ok = true;
+                    break
+                end
+
+                alpha = alpha/2;
+
+            end
+
+            if ~line_ok
+                break
+            end
+
+        end
+
+        if success
+            accepted = true;
+        else
+            ds = ds/4;
+
+            if ds < ds_min
+                diag1.stop_reason = 'ds_underflow';
+                diag1.steps = step-1;
+                diag1.final_ds = ds;
+                return
+            end
+        end
+
+    end
+
+    % Accept the new point.
+    c = ctry;
+    m = mtry;
+    p = ptry;
+
+    kappa = exp(p);
+
+    GridK = make_scaled_grid(Grid,L_reference,kappa);
+
+    ck = expand_cos(c,Grid.N,Grid.Nc);
+    u = real(ifftn(N*ck));
+
+    [E,Ekappa] = compute_E_kappa( ...
+        u,N*ck,eps,eta,GridK,kappa);
+
+    data_out(:,end+1) = [m;E;kappa];
+    u_out{end+1} = u;
+
+    % Stability check.
+    if stab_every > 0 && mod(step,stab_every) == 0
+
+        Jmu = fch_jac_matrix_cos(u,c,eps,eta,GridK);
+        stable = all(real(eig(Jmu(2:end,2:end))) < 0);
+
+        stability_out(end+1) = 2*stable-1;
+
+    else
+        stability_out(end+1) = 0;
+    end
+
+    % Step-size adaptation.
+    if it <= 3
+        ds = min(1.5*ds,ds_max);
+    elseif it <= 6
+        % Keep ds.
+    elseif it <= 9
+        ds = max(0.75*ds,ds_min);
+    else
+        ds = max(0.5*ds,ds_min);
+    end
+
+    if mod(step,50) == 0
+        fprintf(['  step %5d: m=%.6f E=%.6f kappa=%.6f ' ...
+                 'Ekappa=%.3e its=%d ds=%.3e\n'], ...
+                 step,m,E,kappa,Ekappa,it,ds);
+    end
+
+    % Stop at mass bounds.
+    if m <= m_bounds(1) || m >= m_bounds(2)
+        diag1.stop_reason = 'm_bound_reached';
+        diag1.steps = step;
+        diag1.final_ds = ds;
+        break
+    end
+
+    % Closed-loop detection.
+    dist = sqrt( ...
+        sum(Grid.wc.*(c-c0).^2) ...
+        +(m-m0)^2 +(p-p0)^2);
+
+    left_start = left_start || dist > 4*loop_tol;
+
+    if left_start && dist < loop_tol
+        diag1.stop_reason = 'closed_loop';
+        diag1.steps = step;
+        diag1.final_ds = ds;
+        break
+    end
+
+    % Compute the new tangent as the null vector of the physical
+    % augmented Jacobian.
+    B = augmented_jacobian( ...
+        c,m,p,eps,eta,Grid,L_reference,opts);
+
+    [~,~,V] = svd(B);
+    tnew = V(:,end);
+
+    % Keep tangent orientation continuous.
+    if dot(tnew,t) < 0
+        tnew = -tnew;
+    end
+
+    t = normalize_augmented_tangent(tnew,Grid);
+
+end
+
+diag1.gmres_its = 0;
+diag1.prec_builds = 0;
+diag1.final_ds = ds;
+
+end
+
+
+function J = finite_difference_jacobian(fun,x,hbase)
+
+r = fun(x);
+J = zeros(numel(r),numel(x));
+
+for j = 1:numel(x)
+
+    h = hbase*max(1,abs(x(j)));
+
+    xp = x;
+    xm = x;
+
+    xp(j) = xp(j)+h;
+    xm(j) = xm(j)-h;
+
+    J(:,j) = (fun(xp)-fun(xm))/(2*h);
+
+end
 
 end
